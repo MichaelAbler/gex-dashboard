@@ -24,6 +24,21 @@ log = logging.getLogger(__name__)
 
 BASE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{sym}.json"
 
+# cdn.cboe.com redirige désormais vers cdn-api.cboe.com (307). Cloudflare y
+# répond 403 aux GET « nus » : un User-Agent navigateur seul ne suffit pas,
+# le Referer du site CBOE est exigé (vérifié le 2026-12-20). Ces en-têtes
+# restent posés sur la session partagée pour que fetch_chain et
+# fetch_index_spot (VIX) passent tous les deux.
+_CBOE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json,text/plain,*/*",
+    "Referer": "https://www.cboe.com/",
+}
+
 # Symbole OCC : ROOT + YYMMDD + C/P + strike*1000 sur 8 chiffres.
 OCC_RE = re.compile(r"^(?P<root>.+?)(?P<exp>\d{6})(?P<cp>[CP])(?P<strike>\d{8})$")
 
@@ -46,7 +61,7 @@ def _session() -> requests.Session:
     )
     s = requests.Session()
     s.mount("https://", HTTPAdapter(max_retries=retry))
-    s.headers["User-Agent"] = "gex-dashboard/0.1 (personal analytics)"
+    s.headers.update(_CBOE_HEADERS)
     return s
 
 
