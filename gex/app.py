@@ -3337,7 +3337,7 @@ def create_app() -> Dash:
                                             {"label": "Vanna", "value": "vanna"}]),
                     html.Span(id="grad-expiry-label", className="ctl-label"),
                     dcc.RadioItems(id="grad-expiry", className="seg", inline=True,
-                                   value="0dte",
+                                   value="all",
                                    options=[{"label": "0DTE", "value": "0dte"},
                                             {"label": "≤ N j", "value": "ndays"},
                                             {"label": "Tout", "value": "all"}]),
@@ -3346,6 +3346,11 @@ def create_app() -> Dash:
                     html.Span(id="grad-day-label", className="ctl-label"),
                     dcc.Dropdown(id="grad-day", className="dash-dropdown",
                                  clearable=False, style={"width": "180px"}),
+                    html.Span(id="grad-display-label", className="ctl-label"),
+                    dcc.RadioItems(id="grad-display", className="seg", inline=True,
+                                   value="hedge",
+                                   options=[{"label": "Flux de couverture", "value": "hedge"},
+                                            {"label": "Delta dealer", "value": "dealer"}]),
                 ], className="ctl", style={"flexWrap": "wrap"}),
                 dcc.Graph(config=GRAPH_CONFIG, id="gradient-graph"),
             ]),
@@ -4609,7 +4614,8 @@ def create_app() -> Dash:
          Output("tape-hint", "children"), Output("lbl-tape-size", "children"),
          Output("tape-min-size", "options"), Output("tape-combos", "options"),
          Output("grad-greek-label", "children"), Output("grad-expiry-label", "children"),
-         Output("grad-expiry", "options")],
+         Output("grad-expiry", "options"),
+         Output("grad-display-label", "children"), Output("grad-display", "options")],
         [Input("lang", "value"), Input("symbol", "value")],
     )
     def apply_lang(lang, symbol):
@@ -4659,7 +4665,10 @@ def create_app() -> Dash:
                 t(lang, "grad_greek_label"), t(lang, "grad_expiry_label"),
                 [{"label": "0DTE", "value": "0dte"},
                  {"label": "≤ N j" if lang == "fr" else "≤ N d", "value": "ndays"},
-                 {"label": "Tout" if lang == "fr" else "All", "value": "all"}])
+                 {"label": "Tout" if lang == "fr" else "All", "value": "all"}],
+                t(lang, "grad_display_label"),
+                [{"label": t(lang, "grad_display_hedge"), "value": "hedge"},
+                 {"label": t(lang, "grad_display_dealer"), "value": "dealer"}])
 
     @app.callback(
         [Output("brand-sub", "children"), Output("rt-badge", "style"),
@@ -4984,14 +4993,15 @@ def create_app() -> Dash:
         [Input("tick", "n_intervals"), Input("tab", "value"), Input("symbol", "value"),
          Input("lang", "value"), Input("grad-greek", "value"),
          Input("grad-expiry", "value"), Input("grad-ndays", "value"),
-         Input("grad-day", "value")],
+         Input("grad-day", "value"), Input("grad-display", "value")],
     )
-    def refresh_gradient(_, tab, symbol, lang, greek, expiry, ndays, day):
+    def refresh_gradient(_, tab, symbol, lang, greek, expiry, ndays, day, display):
         if tab != "gradient":
             raise PreventUpdate
         hint = t(lang, "grad_hint")
         greek = greek or "charm"
-        expiry = expiry or "0dte"
+        expiry = expiry or "all"
+        display = display or "hedge"
         ndays = int(ndays or 7)
         today = datetime.now(ET).strftime("%Y-%m-%d")
         live = (not day) or day == "live"
@@ -5028,11 +5038,16 @@ def create_app() -> Dash:
 
         from datetime import date as _date
         session_day = _date.fromisoformat(session)
-        surf = gradient.compute_surface_cached(
-            df, spot, symbol, session_day, greek=greek,
-            expiry_filter=expiry, max_days=ndays, snapshot_ts=snap_ts)
         path = gradient.load_price_path(symbol, session, allow_yahoo=True)
-        fig = gradient.render_figure(surf, path, title, lang)
+        last, open_px = gradient.session_reference_prices(path, spot)
+        # Live : spot courant. Rétro : dernier prix réel de la séance.
+        ref = float(spot) if live else last
+        surf = gradient.compute_surface_cached(
+            df, ref, symbol, session_day, greek=greek,
+            expiry_filter=expiry, max_days=ndays, snapshot_ts=snap_ts)
+        surf.spot_ref = ref
+        fig = gradient.render_figure(surf, path, title, lang, display=display,
+                                     spot_open=None if live else open_px)
         return fig, hint
 
     @app.callback(

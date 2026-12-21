@@ -99,7 +99,7 @@ def test_filtre_oi_nul_et_fenetre_strikes():
     df = _chain([
         _one(100.0, "C", DAY, oi=10.0),
         _one(100.0, "P", DAY, oi=0.0),
-        _one(200.0, "C", DAY, oi=10.0),  # hors ±12 %
+        _one(200.0, "C", DAY, oi=10.0),  # hors ±6 %
     ])
     chain = gradient.prepare_chain(df, SPOT, DAY, "0dte")
     assert len(chain) == 1
@@ -118,16 +118,31 @@ def test_am_vs_pm_settlement():
     assert pm.hour == 16 and pm.minute == 0
 
 
-def test_grille_temps_depuis_cloture_precedente():
-    times = gradient.time_grid(DAY)
-    assert times[0] == datetime(2026, 12, 18, 16, 0)  # lundi → vendredi
+def test_grille_temps_depuis_reouverture_globex():
+    times = gradient.time_grid(DAY)  # lundi 2026-12-21
+    assert times[0] == datetime(2026, 12, 20, 18, 0)  # dimanche 18:00
     assert times[-1] == datetime(2026, 12, 21, 16, 0)
     assert (times[1] - times[0]).total_seconds() == 300
+    mardi = gradient.time_grid(date(2026, 12, 22))
+    assert mardi[0] == datetime(2026, 12, 21, 18, 0)
+
+
+def test_flux_de_couverture_inverse_le_delta_dealer():
+    z = np.array([[1.5, -2.0]])
+    np.testing.assert_array_equal(gradient.apply_display(z, "dealer"), z)
+    np.testing.assert_array_equal(gradient.apply_display(z, "hedge"), -z)
+
+
+def test_fenetre_strikes_couvre_3pct_plus_marge():
+    # spot 100, ±3 % = 97..103 ; la marge 6 % doit garder 95 et 105
+    df = _chain([_one(95.0, "C", DAY), _one(105.0, "P", DAY), _one(120.0, "C", DAY)])
+    chain = gradient.prepare_chain(df, SPOT, DAY, "all")
+    assert set(chain["strike"]) == {95.0, 105.0}
 
 
 def test_surface_0dte_rapide_et_forme():
     rows = []
-    for k in range(90, 111):
+    for k in range(95, 106):
         rows.append(_one(float(k), "C", DAY, oi=100.0 + k))
         rows.append(_one(float(k), "P", DAY, oi=80.0 + k))
     surf = gradient.compute_surface(_chain(rows), SPOT, "SPX", DAY, greek="charm")

@@ -11,6 +11,9 @@ Hypothèses (documentées, volontaires) :
 - Multiplicateur 100, taux SOFR du jour (repli constante).
 - Signe dealer identique au GEX / CEX / VEX du reste de l'appli :
   dealers longs calls, courts puts (`sign = +1` call, `-1` put).
+  L'affichage par défaut est le **flux de couverture** (−dDelta_dealer),
+  comme VS3D : positif = les dealers doivent acheter. Le toggle
+  « delta dealer » montre la variation de delta elle-même.
 - q = 0, comme `gex.greeks`.
 - Échéance PM (SPXW, NDXP, SPY, QQQ, ajustées) : 16:00 ET.
   Échéance AM (SPX mensuel, SPXO, NDX mensuel) : 09:30 ET.
@@ -54,7 +57,13 @@ SESSION_OPEN = time(9, 30)
 MIN_T_SECONDS = 300.0
 TIME_STEP_MIN = 5
 PRICE_RANGE = 0.03
-STRIKE_WINDOW = 0.12
+# ±3 % affichés + 3 % de marge : un strike juste hors de la grille
+# porte encore du gamma / charm visible sur le bord.
+STRIKE_WINDOW = 0.06
+GLOBEX_REOPEN = time(18, 0)
+FUTURE_FOR = {"SPX": "ES", "NDX": "NQ", "SPY": "ES", "QQQ": "NQ"}
+DISPLAY_HEDGE = "hedge"
+DISPLAY_DEALER = "dealer"
 
 PRICE_STEP = {
     "SPX": 1.0,
@@ -122,16 +131,51 @@ def expiry_datetime(contract: str, expiry: date) -> datetime:
 
 def previous_session_day(day: date) -> date:
     d = day - timedelta(days=1)
-    while d.weekday() >= 5:
+    while d.weekday() >= 5 or _is_holiday(d):
         d -= timedelta(days=1)
     return d
 
 
+def _is_holiday(day: date) -> bool:
+    """Jours fériés US si un calendrier local est présent, sinon aucun."""
+    for candidate in (
+        store.SETTINGS.data_dir / "us_market_holidays.json",
+        store.SETTINGS.data_dir.parent / "us_market_holidays.json",
+    ):
+        if not candidate.exists():
+            continue
+        try:
+            import json
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return False
+        days = raw if isinstance(raw, list) else raw.get("holidays", raw.get("days", []))
+        wanted = day.isoformat()
+        for item in days:
+            if isinstance(item, str) and item[:10] == wanted:
+                return True
+            if isinstance(item, dict) and str(item.get("date", ""))[:10] == wanted:
+                return True
+        return False
+    return False
+
+
+def globex_reopen(session_day: date) -> datetime:
+    """Réouverture Globex la plus récente avant la séance cash.
+
+    18:00 ET la veille calendaire, en sautant samedi (pas de réouverture).
+    Lundi → dimanche 18:00 ; mardi → lundi 18:00. Un férié en semaine
+    recule encore d'un jour.
+    """
+    d = session_day - timedelta(days=1)
+    while d.weekday() == 5 or (d.weekday() < 5 and _is_holiday(d)):
+        d -= timedelta(days=1)
+    return datetime.combine(d, GLOBEX_REOPEN)
+
+
 def session_bounds(day: date) -> tuple[datetime, datetime]:
-    """Fenêtre VS3D : clôture 16:00 de la séance précédente → 16:00 du jour."""
-    start = datetime.combine(previous_session_day(day), SESSION_CLOSE)
-    end = datetime.combine(day, SESSION_CLOSE)
-    return start, end
+    """Fenêtre VS3D : réouverture Globex → 16:00 ET du jour de séance."""
+    return globex_reopen(day), datetime.combine(day, SESSION_CLOSE)
 
 
 def time_grid(day: date, step_min: int = TIME_STEP_MIN) -> list[datetime]:
@@ -182,7 +226,7 @@ def _expiry_mask(df: pd.DataFrame, session_day: date, expiry_filter: str,
 
 
 def prepare_chain(df: pd.DataFrame, spot: float, session_day: date,
-                  expiry_filter: str = "0dte", max_days: int = 7,
+                  expiry_filter: str = "all", max_days: int = 7,
                   strike_window: float = STRIKE_WINDOW) -> pd.DataFrame:
     """Filtre OI>0, IV exploitable, fenêtre de strikes, échéances."""
     if df is None or df.empty:
@@ -365,16 +409,27 @@ def _fill_times(spots: np.ndarray, chain: pd.DataFrame, times: list[datetime],
     return out
 
 
-def units_for(greek: str) -> str:
-    return {
-        "charm": "$ delta / heure",
-        "gamma": "$ / 1% move",
-        "vanna": "$ delta / point de vol",
-    }[greek]
+def units_for(greek: str, display: str = DISPLAY_HEDGE) -> str:
+    hedge = display != DISPLAY_DEALER
+    if greek == "charm":
+        return ("$ flux de couverture / heure (+ = dealers achètent)"
+                if hedge else "$ delta dealer / heure")
+    if greek == "gamma":
+        return ("$ flux de couverture / 1% (+ = dealers achètent)"
+                if hedge else "$ / 1% move")
+    return ("$ flux de couverture / point de vol (+ = dealers achètent)"
+            if hedge else "$ delta dealer / point de vol")
+
+
+def apply_display(values: np.ndarray, display: str = DISPLAY_HEDGE) -> np.ndarray:
+    """Passe de l'exposition dealer au flux de couverture (−exposition)."""
+    if display == DISPLAY_DEALER:
+        return values
+    return -np.asarray(values, dtype=float)
 
 
 def compute_surface(df: pd.DataFrame, spot: float, symbol: str, session_day: date,
-                    greek: str = "charm", expiry_filter: str = "0dte",
+                    greek: str = "charm", expiry_filter: str = "all",
                     max_days: int = 7, snapshot_ts: datetime | None = None,
                     range_pct: float = PRICE_RANGE) -> GradientSurface:
     """Calcule la surface (spots × times). Vectorisé numpy, un cran de temps à la fois."""
@@ -398,7 +453,7 @@ def compute_surface(df: pd.DataFrame, spot: float, symbol: str, session_day: dat
         symbol=symbol, greek=greek, expiry_filter=expiry_filter,
         session_day=session_day.isoformat(), spots=spots, times=times,
         values=values, spot_ref=float(spot), snapshot_ts=snapshot_ts,
-        n_contracts=int(len(chain)), units=units_for(greek),
+        n_contracts=int(len(chain)), units=units_for(greek, DISPLAY_DEALER),
         assumption=("IV sticky-strike, OI du snapshot, dealers longs calls / shorts puts. "
                     "Échéances > J+1 : Greeks évalués toutes les 60 min et sur un spot "
                     "sur huit, puis interpolés (les 0-1 DTE restent au pas plein)."),
@@ -415,7 +470,7 @@ def cache_key(symbol: str, snapshot_ts: datetime | None, greek: str,
 
 def compute_surface_cached(df: pd.DataFrame, spot: float, symbol: str,
                            session_day: date, greek: str = "charm",
-                           expiry_filter: str = "0dte", max_days: int = 7,
+                           expiry_filter: str = "all", max_days: int = 7,
                            snapshot_ts: datetime | None = None) -> GradientSurface:
     key = cache_key(symbol, snapshot_ts, greek, expiry_filter, max_days,
                     session_day, spot)
@@ -472,50 +527,133 @@ def _path_usable(df: pd.DataFrame, min_rows: int = 10) -> bool:
     return df is not None and not df.empty and len(df) >= min_rows
 
 
-def load_price_path(symbol: str, day: str, allow_yahoo: bool = False) -> pd.DataFrame:
-    """Parcours intraday : bougies stockées, sinon spots d'historique, sinon Yahoo.
-
-    Un historique d'un ou deux spots (pull de démarrage) ne suffit pas à
-    tracer la séance : on passe alors à Yahoo si `allow_yahoo`.
-    """
-    fallback = pd.DataFrame()
-    px = store.load_prices(symbol, day)
-    if not px.empty:
+def _bars_from_store(symbol: str, days: list[str]) -> pd.DataFrame:
+    frames = []
+    for d in days:
+        px = store.load_prices(symbol, d)
+        if px.empty:
+            continue
         cols = [c for c in ("timestamp", "open", "high", "low", "close") if c in px.columns]
-        path = px.sort_values("timestamp")[cols]
-        if _path_usable(path):
-            return path
-        fallback = path
+        frames.append(px.sort_values("timestamp")[cols])
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    out["timestamp"] = pd.to_datetime(out["timestamp"])
+    return out.drop_duplicates("timestamp").sort_values("timestamp")
+
+
+def _clip_window(df: pd.DataFrame, start: datetime, end: datetime) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    ts = pd.to_datetime(df["timestamp"])
+    return df[(ts >= start) & (ts <= end)].copy()
+
+
+def _scale_future_to_index(fut: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
+    """Ramène un parcours future sur l'échelle de l'indice (ratio médian RTH)."""
+    if fut.empty:
+        return fut
+    out = fut.copy()
+    if index is None or index.empty:
+        return out
+    a = fut.copy()
+    b = index.copy()
+    a["timestamp"] = pd.to_datetime(a["timestamp"]).dt.floor("min")
+    b["timestamp"] = pd.to_datetime(b["timestamp"]).dt.floor("min")
+    merged = a.merge(b, on="timestamp", suffixes=("_f", "_i"))
+    merged = merged[(merged["close_f"] > 0) & (merged["close_i"] > 0)]
+    if len(merged) < 5:
+        return out
+    ratio = float((merged["close_i"] / merged["close_f"]).median())
+    for col in ("open", "high", "low", "close"):
+        if col in out.columns:
+            out[col] = out[col] * ratio
+    return out
+
+
+def load_price_path(symbol: str, day: str, allow_yahoo: bool = False) -> pd.DataFrame:
+    """Parcours de la fenêtre Globex → 16:00.
+
+    Priorité : bougies futures stockées (ES/NQ) recalées sur l'indice,
+    puis bougies cash, puis Yahoo (future overnight, sinon indice RTH).
+    """
+    session_day = date.fromisoformat(day)
+    start, end = session_bounds(session_day)
+    day_list = sorted({start.date().isoformat(), day,
+                       previous_session_day(session_day).isoformat()})
+
+    index_stored = _clip_window(_bars_from_store(symbol, day_list), start, end)
+    fut_key = FUTURE_FOR.get(symbol)
+    fut_stored = _clip_window(_bars_from_store(fut_key, day_list), start, end) if fut_key else pd.DataFrame()
+    if _path_usable(fut_stored):
+        return _scale_future_to_index(fut_stored, index_stored)
+
+    if _path_usable(index_stored):
+        return index_stored
+
     h = store.load_history(symbol)
+    hist = pd.DataFrame()
     if not h.empty and "spot" in h.columns:
         hts = pd.to_datetime(h["timestamp"])
-        sel = h[hts.dt.strftime("%Y-%m-%d") == day].sort_values("timestamp")
+        sel = h[(hts >= start) & (hts <= end)].sort_values("timestamp")
         if not sel.empty:
-            out = sel[["timestamp", "spot"]].rename(columns={"spot": "close"})
-            out["open"] = out["high"] = out["low"] = out["close"]
-            if _path_usable(out):
-                return out
-            if fallback.empty:
-                fallback = out
+            hist = sel[["timestamp", "spot"]].rename(columns={"spot": "close"})
+            hist["open"] = hist["high"] = hist["low"] = hist["close"]
+
     if allow_yahoo:
-        y = fetch_yahoo_intraday(symbol, day)
-        if y is not None and not y.empty:
-            return y
-    return fallback
+        if fut_key:
+            fut_y = fetch_yahoo_intraday(fut_key, day, start=start, end=end)
+            idx_y = fetch_yahoo_intraday(symbol, day, start=start, end=end)
+            if _path_usable(fut_y):
+                return _scale_future_to_index(fut_y, idx_y if _path_usable(idx_y) else index_stored)
+            if _path_usable(idx_y):
+                return idx_y
+        else:
+            y = fetch_yahoo_intraday(symbol, day, start=start, end=end)
+            if _path_usable(y):
+                return y
+    if _path_usable(hist):
+        return hist
+    if not index_stored.empty:
+        return index_stored
+    return hist
 
 
-def fetch_yahoo_intraday(symbol: str, day: str) -> pd.DataFrame:
-    """Bougies 1 min (ou 5 min) Yahoo pour une séance. Hors ligne → vide."""
+def session_reference_prices(path: pd.DataFrame | None, fallback: float
+                             ) -> tuple[float, float | None]:
+    """(dernier prix, open de séance) pour les lignes horizontales."""
+    if path is None or path.empty or "close" not in path.columns:
+        return float(fallback), None
+    last = float(path["close"].iloc[-1])
+    open_px = None
+    ts = pd.to_datetime(path["timestamp"])
+    rth = path[ts.dt.time >= SESSION_OPEN]
+    src = rth if not rth.empty else path
+    if "open" in src.columns and pd.notna(src["open"].iloc[0]):
+        open_px = float(src["open"].iloc[0])
+    elif "close" in src.columns:
+        open_px = float(src["close"].iloc[0])
+    return last, open_px
+
+
+def fetch_yahoo_intraday(symbol: str, day: str, start: datetime | None = None,
+                         end: datetime | None = None) -> pd.DataFrame:
+    """Bougies 1 min (ou 5 min) Yahoo. Hors ligne → vide."""
     ticker = YAHOO_TICKER.get(symbol, symbol)
+    session_day = date.fromisoformat(day)
+    if start is None or end is None:
+        start, end = session_bounds(session_day)
     try:
         import yfinance as yf
-        start = day
-        end = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
-        raw = yf.download(ticker, start=start, end=end, interval="1m",
-                          progress=False, auto_adjust=False, threads=False)
+        raw = yf.download(ticker, start=start.date().isoformat(),
+                          end=(end.date() + timedelta(days=1)).isoformat(),
+                          interval="1m", progress=False, auto_adjust=False,
+                          threads=False, prepost=True)
         if raw is None or raw.empty:
-            raw = yf.download(ticker, start=start, end=end, interval="5m",
-                              progress=False, auto_adjust=False, threads=False)
+            raw = yf.download(ticker, start=start.date().isoformat(),
+                              end=(end.date() + timedelta(days=1)).isoformat(),
+                              interval="5m", progress=False, auto_adjust=False,
+                              threads=False, prepost=True)
         if raw is None or raw.empty:
             return pd.DataFrame()
         if isinstance(raw.columns, pd.MultiIndex):
@@ -531,22 +669,21 @@ def fetch_yahoo_intraday(symbol: str, day: str) -> pd.DataFrame:
             "high": raw["High"].to_numpy(dtype=float),
             "low": raw["Low"].to_numpy(dtype=float),
             "close": raw["Close"].to_numpy(dtype=float),
-        })
-        return out.dropna(subset=["close"])
+        }).dropna(subset=["close"])
+        return _clip_window(out, start, end)
     except Exception:  # noqa: BLE001 — le CLI doit rester utilisable hors ligne
         log.exception("Yahoo intraday indisponible pour %s %s", symbol, day)
-        return _fetch_yahoo_chart_api(ticker, day)
+        return _fetch_yahoo_chart_api(ticker, start, end)
 
 
-def _fetch_yahoo_chart_api(ticker: str, day: str) -> pd.DataFrame:
+def _fetch_yahoo_chart_api(ticker: str, start: datetime, end: datetime) -> pd.DataFrame:
     """Repli requests sur l'API chart publique Yahoo, sans yfinance."""
     try:
         import requests
-        start = int(datetime.combine(date.fromisoformat(day), time(0, 0),
-                                     tzinfo=ET).timestamp())
-        end = start + 86400
+        p1 = int(start.replace(tzinfo=ET).timestamp())
+        p2 = int(end.replace(tzinfo=ET).timestamp())
         url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-               f"?period1={start}&period2={end}&interval=1m&includePrePost=true")
+               f"?period1={p1}&period2={p2}&interval=1m&includePrePost=true")
         resp = requests.get(url, timeout=20, headers={
             "User-Agent": "Mozilla/5.0",
         })
@@ -555,22 +692,25 @@ def _fetch_yahoo_chart_api(ticker: str, day: str) -> pd.DataFrame:
         ts = [datetime.fromtimestamp(t, tz=ET).replace(tzinfo=None)
               for t in result["timestamp"]]
         q = result["indicators"]["quote"][0]
-        return pd.DataFrame({
+        out = pd.DataFrame({
             "timestamp": ts,
             "open": q["open"], "high": q["high"],
             "low": q["low"], "close": q["close"],
         }).dropna(subset=["close"])
+        return _clip_window(out, start, end)
     except Exception:  # noqa: BLE001
-        log.exception("API chart Yahoo indisponible pour %s %s", ticker, day)
+        log.exception("API chart Yahoo indisponible pour %s", ticker)
         return pd.DataFrame()
 
 
 def render_figure(surface: GradientSurface, price_path: pd.DataFrame | None,
-                  title: str, lang: str = "fr"):
+                  title: str, lang: str = "fr", display: str = DISPLAY_HEDGE,
+                  spot_open: float | None = None):
     """Heatmap Plotly + parcours du prix + ligne de spot + contour zéro."""
     import plotly.graph_objects as go
 
-    z = surface.values
+    z = apply_display(surface.values, display)
+    units = units_for(surface.greek, display)
     # échelle robuste : percentile pour ne pas écraser le dégradé
     finite = z[np.isfinite(z)]
     # 90e percentile : le charm 0DTE explose à la cloche et écraserait
@@ -582,7 +722,7 @@ def render_figure(surface: GradientSurface, price_path: pd.DataFrame | None,
         x=surface.times, y=surface.spots, z=z,
         zmid=0.0, zmin=-cap, zmax=cap,
         colorscale=[[0.0, "#2166ac"], [0.5, "#1a1a19"], [1.0, "#e6c35c"]],
-        colorbar=dict(title=surface.units, tickfont=dict(color="#c3c2b7")),
+        colorbar=dict(title=units, tickfont=dict(color="#c3c2b7")),
         hovertemplate=("Heure %{x|%H:%M}<br>Spot %{y:.2f}<br>"
                        + surface.greek + " %{z:.3g}<extra></extra>"),
         name=surface.greek,
@@ -613,6 +753,9 @@ def render_figure(surface: GradientSurface, price_path: pd.DataFrame | None,
             )
     fig.add_hline(y=surface.spot_ref, line=dict(color="#ffffff", width=1, dash="dot"),
                   annotation_text="Spot", annotation_font_color="#ffffff")
+    if spot_open is not None and abs(spot_open - surface.spot_ref) > 1e-9:
+        fig.add_hline(y=spot_open, line=dict(color="#c3c2b7", width=1, dash="dash"),
+                      annotation_text="Open", annotation_font_color="#c3c2b7")
     fig.update_layout(
         title=dict(text=title, font=dict(size=13, color="#ffffff"), x=0.01),
         paper_bgcolor="#1a1a19", plot_bgcolor="#1a1a19",
@@ -627,7 +770,8 @@ def render_figure(surface: GradientSurface, price_path: pd.DataFrame | None,
 
 
 def render_png(surface: GradientSurface, price_path: pd.DataFrame | None,
-               out_path: str, title: str) -> str:
+               out_path: str, title: str, display: str = DISPLAY_HEDGE,
+               spot_open: float | None = None) -> str:
     """Export PNG pour le CLI : matplotlib, sans dépendre de kaleido."""
     import matplotlib
     matplotlib.use("Agg")
@@ -636,7 +780,8 @@ def render_png(surface: GradientSurface, price_path: pd.DataFrame | None,
 
     cmap = LinearSegmentedColormap.from_list(
         "gex_grad", ["#2166ac", "#1a1a19", "#e6c35c"])
-    z = surface.values
+    z = apply_display(surface.values, display)
+    units = units_for(surface.greek, display)
     finite = z[np.isfinite(z)]
     # 90e percentile : le charm 0DTE explose à la cloche et écraserait
     # sinon tout le dégradé de la séance.
@@ -663,6 +808,8 @@ def render_png(surface: GradientSurface, price_path: pd.DataFrame | None,
         ax.plot(xs, price_path["close"].to_numpy(), color="#22d3ee",
                 linewidth=1.2, label="Spot")
     ax.axhline(surface.spot_ref, color="white", linestyle=":", linewidth=0.9)
+    if spot_open is not None and abs(spot_open - surface.spot_ref) > 1e-9:
+        ax.axhline(spot_open, color="#c3c2b7", linestyle="--", linewidth=0.8)
     n = len(surface.times)
     ticks = list(range(0, n, max(n // 8, 1)))
     ax.set_xticks(ticks)
@@ -673,7 +820,7 @@ def render_png(surface: GradientSurface, price_path: pd.DataFrame | None,
     ax.set_ylabel(surface.symbol, color="#c3c2b7")
     ax.set_title(title, color="white")
     cbar = fig.colorbar(im, ax=ax)
-    cbar.set_label(surface.units, color="#c3c2b7")
+    cbar.set_label(units, color="#c3c2b7")
     cbar.ax.yaxis.set_tick_params(color="#c3c2b7")
     plt.setp(cbar.ax.yaxis.get_ticklabels(), color="#c3c2b7")
     fig.tight_layout()

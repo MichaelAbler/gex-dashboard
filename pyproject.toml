@@ -39,6 +39,8 @@ dependencies = [
     "mcp>=1.0,<2.0",
     "websockets>=13.0",
     "waitress>=3.0",
+    "matplotlib>=3.8",
+    "yfinance>=0.2",
 ]
 
 [project.optional-dependencies]
