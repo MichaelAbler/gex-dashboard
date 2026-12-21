@@ -22,7 +22,7 @@ from dash import Dash, ctx, dcc, html, no_update
 from dash.dependencies import Input, Output, State
 from dash.exceptions import PreventUpdate
 
-from . import digest, metrics, scales, scalp, store
+from . import digest, gradient, metrics, scales, scalp, store
 from .bars import swing_move, volume_bars, zigzag
 from .api import _futures_last_price, register_api
 from .tt_web import connection_status, register_oauth
@@ -83,7 +83,7 @@ TAB_SELECTED = {"backgroundColor": "#1a1a19", "color": "#ffffff",
                 "border": "1px solid #2c2c2a", "borderTop": "2px solid #3987e5",
                 "padding": "8px 14px", "fontSize": "13px", "fontWeight": "600"}
 HINT_STYLE = {"color": "#898781", "fontSize": "11px", "marginBottom": "8px"}
-TABS = ("main", "profile", "greeks2", "heat", "pos", "tape")
+TABS = ("main", "profile", "greeks2", "heat", "gradient", "pos", "tape")
 
 
 def to_local(ts: pd.Series) -> pd.Series:
@@ -135,6 +135,7 @@ GUIDE_ANCHORS: dict[str, tuple[str, str]] = {
     "vex": ("3-vanna-charm.md", "vanna"),
     "cex": ("3-vanna-charm.md", "charm"),
     "heat": ("4-heatmap.md", "heatmap"),
+    "gradient": ("6-gradient.md", "gradient"),
     "pos": ("5-positionnement.md", "positionnement"),
 }
 
@@ -3325,6 +3326,30 @@ def create_app() -> Dash:
                 dcc.Graph(config=GRAPH_CONFIG, id="heatmap"),
             ]),
 
+            html.Div(id="pane-gradient", children=[
+                html.Div(id="grad-hint", className="hint"),
+                html.Div([
+                    html.Span(id="grad-greek-label", className="ctl-label"),
+                    dcc.RadioItems(id="grad-greek", className="seg", inline=True,
+                                   value="charm",
+                                   options=[{"label": "Charm", "value": "charm"},
+                                            {"label": "Gamma", "value": "gamma"},
+                                            {"label": "Vanna", "value": "vanna"}]),
+                    html.Span(id="grad-expiry-label", className="ctl-label"),
+                    dcc.RadioItems(id="grad-expiry", className="seg", inline=True,
+                                   value="0dte",
+                                   options=[{"label": "0DTE", "value": "0dte"},
+                                            {"label": "≤ N j", "value": "ndays"},
+                                            {"label": "Tout", "value": "all"}]),
+                    dcc.Input(id="grad-ndays", type="number", min=1, max=60, value=7,
+                              style={"width": "64px"}),
+                    html.Span(id="grad-day-label", className="ctl-label"),
+                    dcc.Dropdown(id="grad-day", className="dash-dropdown",
+                                 clearable=False, style={"width": "180px"}),
+                ], className="ctl", style={"flexWrap": "wrap"}),
+                dcc.Graph(config=GRAPH_CONFIG, id="gradient-graph"),
+            ]),
+
             html.Div(id="pane-pos", children=[
                 html.Div(id="pos-hint", className="hint"),
                 dcc.Graph(config=GRAPH_CONFIG, id="oi-change"),
@@ -4582,7 +4607,9 @@ def create_app() -> Dash:
          Output("tape-note", "children"),
          Output("heat-levels-label", "children"), Output("heat-levels", "options"),
          Output("tape-hint", "children"), Output("lbl-tape-size", "children"),
-         Output("tape-min-size", "options"), Output("tape-combos", "options")],
+         Output("tape-min-size", "options"), Output("tape-combos", "options"),
+         Output("grad-greek-label", "children"), Output("grad-expiry-label", "children"),
+         Output("grad-expiry", "options")],
         [Input("lang", "value"), Input("symbol", "value")],
     )
     def apply_lang(lang, symbol):
@@ -4628,7 +4655,11 @@ def create_app() -> Dash:
                 t(lang, "tape_note"),
                 t(lang, "heat_levels_label"), heat_levels_opts,
                 t(lang, "tape_hint"), t(lang, "tape_size_label"),
-                tape_size_opts, tape_combos_opts)
+                tape_size_opts, tape_combos_opts,
+                t(lang, "grad_greek_label"), t(lang, "grad_expiry_label"),
+                [{"label": "0DTE", "value": "0dte"},
+                 {"label": "≤ N j" if lang == "fr" else "≤ N d", "value": "ndays"},
+                 {"label": "Tout" if lang == "fr" else "All", "value": "all"}])
 
     @app.callback(
         [Output("brand-sub", "children"), Output("rt-badge", "style"),
@@ -4930,6 +4961,79 @@ def create_app() -> Dash:
         return (heatmap_fig(symbol, lang, day, window, xf, unit, levels_shown,
                             relayout=None if reset else relayout),
                 t(lang, "heat_hint"))
+
+    @app.callback(
+        [Output("grad-day", "options"), Output("grad-day", "value"),
+         Output("grad-day-label", "children")],
+        [Input("symbol", "value"), Input("lang", "value"), Input("tab", "value")],
+        State("grad-day", "value"),
+    )
+    def grad_days(symbol, lang, tab, current):
+        days = store.snapshot_days(symbol)
+        today = datetime.now(ET).strftime("%Y-%m-%d")
+        if today not in days:
+            days = sorted(days + [today])
+        opts = [{"label": t(lang, "grad_live"), "value": "live"}]
+        opts += [{"label": d, "value": d} for d in reversed(days)]
+        values = {o["value"] for o in opts}
+        value = current if current in values else "live"
+        return opts, value, t(lang, "grad_day_label")
+
+    @app.callback(
+        [Output("gradient-graph", "figure"), Output("grad-hint", "children")],
+        [Input("tick", "n_intervals"), Input("tab", "value"), Input("symbol", "value"),
+         Input("lang", "value"), Input("grad-greek", "value"),
+         Input("grad-expiry", "value"), Input("grad-ndays", "value"),
+         Input("grad-day", "value")],
+    )
+    def refresh_gradient(_, tab, symbol, lang, greek, expiry, ndays, day):
+        if tab != "gradient":
+            raise PreventUpdate
+        hint = t(lang, "grad_hint")
+        greek = greek or "charm"
+        expiry = expiry or "0dte"
+        ndays = int(ndays or 7)
+        today = datetime.now(ET).strftime("%Y-%m-%d")
+        live = (not day) or day == "live"
+        session = today if live else day
+        title = guided(t(lang, "grad_title", greek=greek, symbol=symbol, day=session),
+                       "gradient")
+
+        if symbol not in ("SPX", "NDX", "SPY", "QQQ"):
+            return empty_fig(t(lang, "grad_unsupported"), title), hint
+
+        snap_ts = None
+        if live:
+            st = chain_state(symbol)
+            with STATE.lock:
+                df, snap = st.enriched, st.snapshot
+            if df is None or snap is None:
+                # repli disque : snapshot du jour, sinon dernier connu
+                loaded = store.load_latest_snapshot(symbol)
+                if loaded is None:
+                    return empty_fig(t(lang, "waiting_first_pull"), title), hint
+                df, snap_ts = loaded
+                spot = float(df["spot"].iloc[0]) if "spot" in df.columns else None
+            else:
+                spot = snap.spot
+                snap_ts = snap.feed_timestamp
+        else:
+            loaded = gradient.snapshot_at_or_before_open(symbol, session)
+            if loaded is None:
+                return empty_fig(t(lang, "grad_none", day=session), title), hint
+            df, snap_ts = loaded
+            spot = float(df["spot"].iloc[0]) if "spot" in df.columns else None
+        if df is None or df.empty or not spot:
+            return empty_fig(t(lang, "grad_none", day=session), title), hint
+
+        from datetime import date as _date
+        session_day = _date.fromisoformat(session)
+        surf = gradient.compute_surface_cached(
+            df, spot, symbol, session_day, greek=greek,
+            expiry_filter=expiry, max_days=ndays, snapshot_ts=snap_ts)
+        path = gradient.load_price_path(symbol, session, allow_yahoo=True)
+        fig = gradient.render_figure(surf, path, title, lang)
+        return fig, hint
 
     @app.callback(
         [Output("oi-change", "figure"), Output("pos-hint", "children")],

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time as time_mod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 
@@ -79,8 +80,9 @@ def pull_symbol(symbol: str, persist_snapshot: bool) -> None:
         store.append_daily("flows", symbol, flow, now)
 
     if persist_snapshot:
-        store.save_snapshot(symbol, enriched, now)
+        path = store.save_snapshot(symbol, enriched, now)
         store.append_history(summary.as_row())
+        log.info("%s snapshot persisté → %s", symbol, path)
 
     with STATE.lock:
         st.snapshot = snap
@@ -121,6 +123,29 @@ _CADENCE = _Cadence()
 _CONSTITUENT_CADENCE = _Cadence(SETTINGS.constituent_interval_s)
 _CONSTITUENT_SNAPSHOT = _Cadence(SETTINGS.constituent_snapshot_interval_s)
 
+# Horodatage monotone du dernier snapshot CIBLE persisté. Distinct de
+# `_Cadence` : la cadence par itérations suppose que `pull_all` tourne
+# vraiment toutes les `flow_interval_s`. Or APScheduler 3 a
+# `misfire_grace_time=1` par défaut — un job réveillé avec >1 s de retard
+# est SAUTÉ (« Run time of job was missed »). Sous dashboard chargé, une
+# partie des ticks disparaît ; compter les itérations étire alors
+# l'intervalle réel des snapshots, jusqu'à n'en garder qu'un (celui du
+# pull forcé au démarrage) si trop de ticks sautent. L'horloge murale
+# persiste dès que `snapshot_interval_s` s'est écoulé, quel que soit le
+# nombre de ticks manqués.
+_LAST_TARGET_SNAPSHOT_MONO: float | None = None
+
+
+def _target_snapshot_due(force: bool = False) -> bool:
+    if force or _LAST_TARGET_SNAPSHOT_MONO is None:
+        return True
+    return (time_mod.monotonic() - _LAST_TARGET_SNAPSHOT_MONO) >= SETTINGS.snapshot_interval_s
+
+
+def _mark_target_snapshot() -> None:
+    global _LAST_TARGET_SNAPSHOT_MONO
+    _LAST_TARGET_SNAPSHOT_MONO = time_mod.monotonic()
+
 
 def pull_vix() -> None:
     """VIX comme donnée de confluence (get_market_context, MCP) : pas un
@@ -137,11 +162,12 @@ def pull_vix() -> None:
 def pull_all(force: bool = False) -> None:
     if SETTINGS.market_hours_only and not market_is_open() and not force:
         return
-    persist = _CADENCE.tick()
+    persist = _target_snapshot_due(force)
     due = _CONSTITUENT_CADENCE.tick()
     persist_constituent = _CONSTITUENT_SNAPSHOT.tick()
     if due or force:
         pull_vix()
+    saved_target = False
     for key, u in UNDERLYINGS.items():
         if not u.enabled:
             continue
@@ -159,10 +185,17 @@ def pull_all(force: bool = False) -> None:
         try:
             pull_symbol(key, persist_snapshot=(persist_constituent if is_constituent
                                                else persist))
+            if persist and not is_constituent:
+                saved_target = True
         except Exception as e:  # noqa: BLE001 — la boucle doit survivre
             log.exception("Échec pull %s", key)
             with STATE.lock:
                 STATE.last_error = f"{key}: {e}"
+    # On ne marque l'horloge qu'après au moins une écriture cible réussie :
+    # un cycle où tous les pulls CBOE échouent doit réessayer au tick suivant,
+    # pas attendre encore `snapshot_interval_s`.
+    if persist and saved_target:
+        _mark_target_snapshot()
 
 
 def push_data_repo() -> None:
@@ -593,6 +626,13 @@ def start_scheduler(embedded_capture: bool = True) -> BackgroundScheduler:
         seconds=SETTINGS.flow_interval_s,
         max_instances=1,
         coalesce=True,
+        # Défaut APScheduler = 1 s : un réveil tardif (GIL, pull CBOE un peu
+        # long, pic Dash) faisait sauter le tick. On laisse jusqu'à un
+        # intervalle complet de retard pour que le pull rattrape au lieu
+        # d'être abandonné — c'est ce qui, combiné à une cadence snapshot
+        # comptée en itérations, n'avait laissé que le snapshot de démarrage
+        # sur une séance de ~9 h le 2026-12-21.
+        misfire_grace_time=max(SETTINGS.flow_interval_s, 120),
     )
     if embedded_capture:
         add_flush_jobs(sched)

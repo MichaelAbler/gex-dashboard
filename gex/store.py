@@ -447,6 +447,30 @@ def load_previous_snapshot(symbol: str, before_day: str) -> tuple[str, pd.DataFr
     return (prev, df) if df is not None else None
 
 
+def load_snapshot_at_or_before(symbol: str, when: datetime
+                               ) -> tuple[pd.DataFrame, datetime] | None:
+    """Dernier snapshot dont l'horodatage (nom de fichier, ET naïf) est ≤ `when`.
+
+    Sert au mode rétroactif Gradient : l'open interest ne bougeant qu'une
+    fois par jour, la photo d'ouverture (ou la dernière de la veille) est
+    la bonne base de position.
+    """
+    if when.tzinfo is not None:
+        when = when.replace(tzinfo=None)
+    days = [d for d in snapshot_days(symbol) if d <= when.strftime("%Y-%m-%d")]
+    for day in reversed(days):
+        root = SETTINGS.data_dir / "snapshots" / symbol / day
+        files = sorted(root.glob("*.parquet")) if root.exists() else []
+        for f in reversed(files):
+            try:
+                ts = datetime.strptime(f"{day} {f.stem}", "%Y-%m-%d %H%M%S")
+            except ValueError:
+                continue
+            if ts <= when:
+                return pd.read_parquet(f), ts
+    return None
+
+
 _HISTORY_CACHE: tuple[float, pd.DataFrame] | None = None
 HISTORY_CACHE_S = 5.0
 
