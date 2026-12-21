@@ -178,6 +178,14 @@ def session_bounds(day: date) -> tuple[datetime, datetime]:
     return globex_reopen(day), datetime.combine(day, SESSION_CLOSE)
 
 
+def session_cash_started(day: date, now: datetime | None = None) -> bool:
+    """True dès l'open cash 09:30 ET du jour de séance."""
+    now = now or datetime.now(ET).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.replace(tzinfo=None)
+    return now >= datetime.combine(day, SESSION_OPEN)
+
+
 def time_grid(day: date, step_min: int = TIME_STEP_MIN) -> list[datetime]:
     start, end = session_bounds(day)
     out = []
@@ -492,6 +500,36 @@ def clear_cache() -> None:
         _CACHE.clear()
 
 
+def snapshot_for_session(symbol: str, day: date | str, now: datetime | None = None
+                         ) -> tuple[pd.DataFrame, datetime] | None:
+    """Snapshot de position pour une séance.
+
+    Si la séance cash n'a pas encore commencé, on prend le dernier snapshot
+    disponible, même s'il date de l'intraday de la séance précédente : c'est
+    la chaîne la plus récente, en attendant la mise à jour overnight de l'OI.
+    Sinon, dernier snapshot à ou avant l'open.
+    """
+    day_d = day if isinstance(day, date) else date.fromisoformat(day)
+    if not session_cash_started(day_d, now):
+        latest = store.load_latest_snapshot(symbol)
+        if latest is not None:
+            return latest
+    return snapshot_at_or_before_open(symbol, day_d)
+
+
+def oi_stale_warning(snapshot_ts: datetime, session_day: date,
+                     now: datetime | None = None) -> str | None:
+    """Avertissement si l'OI du snapshot précède la séance précédente."""
+    if session_cash_started(session_day, now):
+        return None
+    prior = previous_session_day(session_day)
+    if snapshot_ts.date() <= prior:
+        return (f"Attention : snapshot {snapshot_ts:%Y-%m-%d %H:%M} pris pendant "
+                f"ou avant la séance du {prior.isoformat()} ; l'open interest CBOE "
+                f"date d'avant cette séance précédente (l'OI est mis à jour overnight).")
+    return None
+
+
 def snapshot_at_or_before_open(symbol: str, day: date | str
                                ) -> tuple[pd.DataFrame, datetime] | None:
     """Dernier snapshot persisté à ou avant l'open cash (09:30 ET) de `day`.
@@ -549,33 +587,124 @@ def _clip_window(df: pd.DataFrame, start: datetime, end: datetime) -> pd.DataFra
     return df[(ts >= start) & (ts <= end)].copy()
 
 
-def _scale_future_to_index(fut: pd.DataFrame, index: pd.DataFrame) -> pd.DataFrame:
-    """Ramène un parcours future sur l'échelle de l'indice (ratio médian RTH)."""
-    if fut.empty:
-        return fut
+def apply_future_basis(fut: pd.DataFrame, basis: float) -> pd.DataFrame:
+    """Future → indice : prix_indice = prix_future − basis, basis = F − S."""
     out = fut.copy()
-    if index is None or index.empty:
-        return out
-    a = fut.copy()
-    b = index.copy()
-    a["timestamp"] = pd.to_datetime(a["timestamp"]).dt.floor("min")
-    b["timestamp"] = pd.to_datetime(b["timestamp"]).dt.floor("min")
-    merged = a.merge(b, on="timestamp", suffixes=("_f", "_i"))
-    merged = merged[(merged["close_f"] > 0) & (merged["close_i"] > 0)]
-    if len(merged) < 5:
-        return out
-    ratio = float((merged["close_i"] / merged["close_f"]).median())
     for col in ("open", "high", "low", "close"):
         if col in out.columns:
-            out[col] = out[col] * ratio
+            out[col] = out[col] - float(basis)
     return out
 
 
-def load_price_path(symbol: str, day: str, allow_yahoo: bool = False) -> pd.DataFrame:
-    """Parcours de la fenêtre Globex → 16:00.
+def _last_close_at_or_before(df: pd.DataFrame, when: datetime) -> float | None:
+    if df is None or df.empty or "close" not in df.columns:
+        return None
+    ts = pd.to_datetime(df["timestamp"])
+    sel = df[ts <= when]
+    if sel.empty:
+        return None
+    return float(sel["close"].iloc[-1])
 
-    Priorité : bougies futures stockées (ES/NQ) recalées sur l'indice,
-    puis bougies cash, puis Yahoo (future overnight, sinon indice RTH).
+
+def futures_cash_basis(symbol: str, session_day: date, allow_yahoo: bool = False,
+                       cash_spot: float | None = None,
+                       snapshot_ts: datetime | None = None,
+                       chain: pd.DataFrame | None = None) -> float | None:
+    """Basis F − S à la clôture cash de la séance précédente.
+
+    Repli : spot du snapshot contre le future au même instant, puis basis
+    de parité call-put de la chaîne. Sans basis, on ne doit PAS tracer le
+    future brut sur l'échelle de l'indice.
+    """
+    fut_key = FUTURE_FOR.get(symbol)
+    if fut_key is None or symbol not in ("SPX", "NDX"):
+        return None
+    prior = previous_session_day(session_day)
+    close_ts = datetime.combine(prior, SESSION_CLOSE)
+    prior_s = prior.isoformat()
+
+    cash = _bars_from_store(symbol, [prior_s])
+    fut = _bars_from_store(fut_key, [prior_s])
+    if allow_yahoo:
+        rth_start = datetime.combine(prior, SESSION_OPEN)
+        if cash.empty:
+            cash = fetch_yahoo_intraday(symbol, prior_s, start=rth_start, end=close_ts)
+        if fut.empty:
+            fut = fetch_yahoo_intraday(fut_key, prior_s, start=rth_start, end=close_ts)
+
+    if not cash.empty and not fut.empty:
+        a = fut.copy()
+        b = cash.copy()
+        a["timestamp"] = pd.to_datetime(a["timestamp"]).dt.floor("min")
+        b["timestamp"] = pd.to_datetime(b["timestamp"]).dt.floor("min")
+        merged = a.merge(b, on="timestamp", suffixes=("_f", "_i"))
+        merged = merged[(merged["close_f"] > 0) & (merged["close_i"] > 0)]
+        if len(merged) >= 5:
+            return float((merged["close_f"] - merged["close_i"]).median())
+        fut_px = _last_close_at_or_before(fut, close_ts)
+        cash_px = _last_close_at_or_before(cash, close_ts)
+        if fut_px is not None and cash_px is not None:
+            return float(fut_px - cash_px)
+
+    cash_px = _last_close_at_or_before(cash, close_ts) if not cash.empty else None
+    if cash_px is None:
+        cash_px = cash_spot
+    if cash_px is not None and snapshot_ts is not None and not fut.empty:
+        fut_px = _last_close_at_or_before(fut, snapshot_ts)
+        if fut_px is not None:
+            return float(fut_px - cash_px)
+    if cash_px is not None and allow_yahoo and snapshot_ts is not None:
+        fut_snap = fetch_yahoo_intraday(
+            fut_key, snapshot_ts.date().isoformat(),
+            start=snapshot_ts - timedelta(minutes=15),
+            end=snapshot_ts + timedelta(minutes=1))
+        fut_px = _last_close_at_or_before(fut_snap, snapshot_ts)
+        if fut_px is not None:
+            return float(fut_px - cash_px)
+
+    if chain is not None and cash_px is not None:
+        try:
+            from .metrics import futures_basis
+            b = futures_basis(chain, float(cash_px), prior)
+            if b is not None:
+                return float(b)
+        except Exception:  # noqa: BLE001
+            log.exception("Basis de parité indisponible pour %s", symbol)
+    return None
+
+
+def _scale_future_to_index(fut: pd.DataFrame, index: pd.DataFrame,
+                           basis: float | None = None) -> pd.DataFrame:
+    """Ramène un parcours future sur l'échelle cash par le basis F − S.
+
+    Un ratio médian mélangeait le portage et le niveau ; le basis additif
+    est la conversion utilisée partout ailleurs (cf. gex/scales.py).
+    """
+    if fut.empty:
+        return fut
+    if basis is None and index is not None and not index.empty:
+        a = fut.copy()
+        b = index.copy()
+        a["timestamp"] = pd.to_datetime(a["timestamp"]).dt.floor("min")
+        b["timestamp"] = pd.to_datetime(b["timestamp"]).dt.floor("min")
+        merged = a.merge(b, on="timestamp", suffixes=("_f", "_i"))
+        merged = merged[(merged["close_f"] > 0) & (merged["close_i"] > 0)]
+        if len(merged) >= 5:
+            basis = float((merged["close_f"] - merged["close_i"]).median())
+    if basis is None:
+        return pd.DataFrame()
+    return apply_future_basis(fut, basis)
+
+
+def load_price_path(symbol: str, day: str, allow_yahoo: bool = False,
+                   cash_spot: float | None = None,
+                   snapshot_ts: datetime | None = None,
+                   chain: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Parcours de la fenêtre Globex → 16:00, en points d'indice.
+
+    Le future overnight (ES/NQ) est converti par le basis F − S de la
+    clôture cash précédente. Sans basis, le future brut n'est jamais
+    renvoyé sur l'échelle SPX/NDX.
     """
     session_day = date.fromisoformat(day)
     start, end = session_bounds(session_day)
@@ -583,10 +712,15 @@ def load_price_path(symbol: str, day: str, allow_yahoo: bool = False) -> pd.Data
                        previous_session_day(session_day).isoformat()})
 
     index_stored = _clip_window(_bars_from_store(symbol, day_list), start, end)
-    fut_key = FUTURE_FOR.get(symbol)
+    fut_key = FUTURE_FOR.get(symbol) if symbol in ("SPX", "NDX") else None
     fut_stored = _clip_window(_bars_from_store(fut_key, day_list), start, end) if fut_key else pd.DataFrame()
+    basis = futures_cash_basis(symbol, session_day, allow_yahoo=allow_yahoo,
+                               cash_spot=cash_spot, snapshot_ts=snapshot_ts,
+                               chain=chain)
     if _path_usable(fut_stored):
-        return _scale_future_to_index(fut_stored, index_stored)
+        converted = _scale_future_to_index(fut_stored, index_stored, basis)
+        if _path_usable(converted):
+            return converted
 
     if _path_usable(index_stored):
         return index_stored
@@ -605,7 +739,10 @@ def load_price_path(symbol: str, day: str, allow_yahoo: bool = False) -> pd.Data
             fut_y = fetch_yahoo_intraday(fut_key, day, start=start, end=end)
             idx_y = fetch_yahoo_intraday(symbol, day, start=start, end=end)
             if _path_usable(fut_y):
-                return _scale_future_to_index(fut_y, idx_y if _path_usable(idx_y) else index_stored)
+                converted = _scale_future_to_index(
+                    fut_y, idx_y if not idx_y.empty else index_stored, basis)
+                if _path_usable(converted):
+                    return converted
             if _path_usable(idx_y):
                 return idx_y
         else:

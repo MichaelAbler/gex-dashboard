@@ -39,15 +39,23 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     day = date.fromisoformat(args.day)
-    loaded = gradient.snapshot_at_or_before_open(args.symbol, day)
+    loaded = gradient.snapshot_for_session(args.symbol, day)
     if loaded is None:
-        print(f"Aucun snapshot persisté pour {args.symbol} à ou avant l'open du {args.day}.",
+        print(f"Aucun snapshot persisté pour {args.symbol} avant la séance du {args.day}.",
               file=sys.stderr)
         return 2
     df, ts = loaded
+    warn = gradient.oi_stale_warning(ts, day)
+    if warn:
+        print(warn, file=sys.stderr)
     chain_spot = float(df["spot"].iloc[0]) if "spot" in df.columns else float(df["strike"].median())
-    path = gradient.load_price_path(args.symbol, args.day, allow_yahoo=not args.no_yahoo)
+    path = gradient.load_price_path(
+        args.symbol, args.day, allow_yahoo=not args.no_yahoo,
+        cash_spot=chain_spot, snapshot_ts=ts, chain=df)
     last, open_px = gradient.session_reference_prices(path, chain_spot)
+    if not gradient.session_cash_started(day) and (path is None or path.empty):
+        # séance pas commencée et pas de parcours : clôture cash précédente
+        last = chain_spot
     # Grille centrée sur le prix de séance, pas sur le spot parfois périmé
     # du snapshot d'ouverture (clôture de la veille).
     surf = gradient.compute_surface(

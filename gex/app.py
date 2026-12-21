@@ -5028,17 +5028,23 @@ def create_app() -> Dash:
                 spot = snap.spot
                 snap_ts = snap.feed_timestamp
         else:
-            loaded = gradient.snapshot_at_or_before_open(symbol, session)
+            loaded = gradient.snapshot_for_session(symbol, session)
             if loaded is None:
                 return empty_fig(t(lang, "grad_none", day=session), title), hint
             df, snap_ts = loaded
             spot = float(df["spot"].iloc[0]) if "spot" in df.columns else None
+            warn = gradient.oi_stale_warning(
+                snap_ts, datetime.strptime(session, "%Y-%m-%d").date())
+            if warn:
+                hint = warn + " " + hint
         if df is None or df.empty or not spot:
             return empty_fig(t(lang, "grad_none", day=session), title), hint
 
         from datetime import date as _date
         session_day = _date.fromisoformat(session)
-        path = gradient.load_price_path(symbol, session, allow_yahoo=True)
+        path = gradient.load_price_path(
+            symbol, session, allow_yahoo=True, cash_spot=spot,
+            snapshot_ts=snap_ts, chain=df)
         last, open_px = gradient.session_reference_prices(path, spot)
         # Live : spot courant. Rétro : dernier prix réel de la séance.
         ref = float(spot) if live else last

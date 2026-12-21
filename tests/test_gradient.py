@@ -161,6 +161,42 @@ def test_cache_renvoie_le_meme_objet():
     gradient.clear_cache()
 
 
+def test_future_overnight_converti_par_le_basis():
+    """ES 7423 avec basis 68.6 doit revenir vers le cash ~7354, pas rester à 7423."""
+    fut = pd.DataFrame({
+        "timestamp": [datetime(2026, 12, 21, 18, 0), datetime(2026, 12, 21, 18, 35)],
+        "open": [7417.25, 7423.5],
+        "high": [7419.0, 7425.0],
+        "low": [7414.25, 7422.0],
+        "close": [7417.25, 7423.0],
+    })
+    basis = 7417.75 - 7349.16  # ES − SPX à la clôture cash précédente
+    converted = gradient.apply_future_basis(fut, basis)
+    assert converted["close"].iloc[-1] == pytest.approx(7423.0 - basis, abs=1e-6)
+    assert converted["close"].iloc[-1] < 7400
+    # sans recouvrement cash, l'ancien repli renvoyait le future brut
+    raw = gradient._scale_future_to_index(fut, pd.DataFrame(), basis=None)
+    assert raw.empty
+    scaled = gradient._scale_future_to_index(fut, pd.DataFrame(), basis=basis)
+    assert scaled["close"].iloc[-1] == pytest.approx(7354.41, abs=0.05)
+
+
+def test_seance_pas_commencee_prend_le_dernier_snapshot(tmp_path, monkeypatch):
+    from gex.config import SETTINGS
+    from gex import store
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    df = _chain([_one(100.0, "C", DAY)])
+    df["spot"] = 7349.16
+    store.save_snapshot("SPX", df, datetime(2026, 12, 21, 12, 38))
+    now = datetime(2026, 12, 21, 18, 45)  # avant l'open du 22
+    loaded = gradient.snapshot_for_session("SPX", date(2026, 12, 22), now=now)
+    assert loaded is not None
+    assert loaded[1] == datetime(2026, 12, 21, 12, 38)
+    warn = gradient.oi_stale_warning(loaded[1], date(2026, 12, 22), now=now)
+    assert warn is not None and "open interest" in warn
+
+
 def test_vanna_unites_point_de_vol():
     df = _chain([_one(90.0, "C", DAY, oi=100.0)])
     when = datetime(2026, 12, 21, 12, 0)
