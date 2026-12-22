@@ -23,4 +23,4 @@ C'est le croisement des deux qui compte : si le prix (en bas) traverse une gross
 
 ---
 
-*[← Retour au sommaire](README.md) · [← Vanna & Charm](3-vanna-charm.md) · [Onglet suivant : Positionnement →](5-positionnement.md)*
+*[← Retour au sommaire](README.md) · [← Vanna & Charm](3-vanna-charm.md) · [Onglet suivant : Gradient →](6-gradient.md)*

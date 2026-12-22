@@ -243,6 +243,7 @@ semaine (`--end` + `--daily-days 7`).
 - `gex/metrics.py` — GEX/DEX par strike, zero gamma, P/C, flux delta
 - `gex/store.py` — Parquet : snapshots complets (10 min), flux (1 min), historique
 - `gex/scheduler.py` — boucle APScheduler, heures de marché ET (9:30–16:15)
+- `gex/gradient.py` — surface Gradient (charm/gamma/vanna × prix × heure)
 - `gex/app.py` — dashboard Dash (refresh auto 60 s)
 
 ## Conventions de calcul
@@ -256,6 +257,9 @@ semaine (`--end` + `--daily-days 7`).
   vrai order-flow signé.
 - Échéances posées à 16:00 ET ; contrats expirés exclus ; 0DTE gardé en séance
   avec plancher de 5 min sur t.
+- **Gradient** : mêmes conventions de signe ; IV sticky-strike ; charm en $ de
+  delta par heure, gamma en $ par 1 %, vanna en $ de delta par point de vol.
+  SPX / SPXO / NDX mensuel = règlement AM 09:30 ET, le reste = PM 16:00 ET.
 
 ## Soutenir le projet
 

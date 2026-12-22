@@ -28,4 +28,4 @@ Un strike avec beaucoup de gamma mais **aucune variation ici** est un niveau anc
 
 ---
 
-*[← Retour au sommaire](README.md) · [← Heatmap](4-heatmap.md)*
+*[← Retour au sommaire](README.md) · [← Gradient](6-gradient.md)*

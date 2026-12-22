@@ -12,7 +12,8 @@ Ensuite, un fichier par onglet, dans l'ordre où ils apparaissent sur le dashboa
 2. **[Gamma Profile](2-gamma-profile.md)** — "et si le prix était ailleurs ?", le GEX net simulé à d'autres prix.
 3. **[Vanna & Charm](3-vanna-charm.md)** — deux effets plus subtils : la sensibilité à la volatilité, et l'écoulement du temps.
 4. **[Heatmap](4-heatmap.md)** — le prix réel (en bougies) superposé à la structure de gamma.
-5. **[Positionnement](5-positionnement.md)** — ce qui a changé depuis hier, pas juste l'état du jour.
+5. **[Gradient](6-gradient.md)** — carte d'exposition dealers (charm, gamma, vanna) selon le prix et l'heure.
+6. **[Positionnement](5-positionnement.md)** — ce qui a changé depuis hier, pas juste l'état du jour.
 
 ## Partager le verdict avec des amis
 

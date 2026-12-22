@@ -222,6 +222,9 @@ without redistributing a personally-licensed feed. Setup in the
   true signed order flow.
 - Expiries set at 16:00 ET; expired contracts excluded; 0DTE kept intraday
   with a 5-minute floor on t.
+- **Gradient**: same sign convention; sticky-strike IV; charm in $ delta per
+  hour, gamma in $ per 1%, vanna in $ delta per vol point. SPX / SPXO /
+  monthly NDX = AM settlement 09:30 ET, everything else = PM 16:00 ET.
 
 ## Supporting the project
 
